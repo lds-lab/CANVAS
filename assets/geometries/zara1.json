@@ -1,0 +1,20 @@
+{    "obstacles": {
+    "left building": {
+        "xmin": 0.0,
+        "xmax": 9.5,
+        "ymin": 7.8,
+        "ymax": 14.0
+    },
+    "left car": {
+        "xmin": 1.4,
+        "xmax": 6.4,
+        "ymin": 0.0,
+        "ymax": 3.0
+    },
+    "right upper car": {
+        "xmin": 9.5,
+        "xmax": 11.8,
+        "ymin": 6.4,
+        "ymax": 14.0
+    }}
+}

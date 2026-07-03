@@ -1,0 +1,427 @@
+\appendix[Repository Architecture]
+\label{appendix:repository}
+
+This appendix describes the software architecture of the CANVAS repository,%
+\footnote{\url{https://github.com/CORE-SNU/CANVAS}}
+intended to help users navigate the codebase and extend the framework with
+custom prediction models, controllers, score functions, or competency
+indices.
+All code references in what follows are relative to the package root
+\texttt{canvas/}; the canonical end-to-end driver that wires every
+component is \texttt{examples/simulation\_mpc\_lqt.py}.
+
+\subsection{Design Principles}
+
+CANVAS is implemented entirely in Python and organized around three
+principles that follow directly from the goals stated in
+Section~\ref{sec:tool_overview}.
+%
+\begin{enumerate}
+  \item \textbf{Uniform data contract.}
+    Every component in the pipeline---predictors, controllers, score
+    functions, conformal predictors, and competency indices---communicates
+    via a single data type: a dictionary mapping pedestrian identifiers
+    to NumPy arrays, i.e., \texttt{Dict[int, np.ndarray]}.
+    Observed histories have shape $(H, 2)$ and predicted futures have
+    shape $(N, 2)$, where $H$ and $N$ denote the history and prediction
+    lengths, respectively.
+    This contract eliminates format-conversion boilerplate and lets
+    any predictor be composed with any controller without adapter code.
+
+  \item \textbf{Single-responsibility modules.}
+    Each conceptual block in Fig.~\ref{fig:outline}---the forecasting
+    model, the score function, the conformal predictor, and the
+    competency index---is realized as an independent Python class with a
+    \texttt{\_\_call\_\_} interface.
+    A user who wishes to swap in a new prediction model, for instance,
+    need only implement a callable that respects the dictionary contract
+    above; the remainder of the pipeline requires no modification.
+
+  \item \textbf{Dataset-driven, open-loop simulation.}
+    Rather than requiring a physics engine or a ROS installation, the
+    core evaluation loop replays recorded pedestrian trajectories from
+    NumPy arrays while simulating the ego-robot via unicycle kinematics.
+    This makes experiments reproducible and lightweight: a single call
+    to \texttt{examples/simulation\_mpc\_lqt.py} runs a complete
+    predict-and-control experiment and produces per-frame competency
+    indices, cost breakdowns, empirical miscoverage curves, and
+    (optionally) rendered frames.
+\end{enumerate}
+
+\subsection{Module Overview}
+
+All core modules reside under \texttt{canvas/} and are organized as
+follows:
+%
+\begin{verbatim}
+canvas/
+  datasets/             # Dataset, RegisteredDatasets, DatasetSpec
+  envs/                 # Environment, Geometry, visualization utils
+  predictors/           # Predictors factory + per-model submodules
+  controllers/          # BaseMPC, KernelMPPI, optim_solver, factory
+  conformal_predictors/ # DelayedACI, LinearQuantileTracker, scores
+  competency_indices/   # MovingAverage/Conformalized/Hindsight CI
+  detection/            # pedestrian detection utilities
+  assets/               # robot sprite, overlay helpers
+\end{verbatim}
+
+\smallskip\noindent\textbf{Datasets}
+(\texttt{datasets/}).
+The \texttt{Dataset} class (\texttt{datasets/dataset.py}) wraps a single
+\texttt{.npy} array of shape $(T, n_{\mathrm{agents}}, 2)$, interpolates
+internal NaNs, and exposes \texttt{get\_scene(timestep, history\_length)}
+and \texttt{get\_future(timestep, future\_length, history\_length)},
+both of which return dictionaries keyed by pedestrian id.
+The registry \texttt{RegisteredDatasets} in \texttt{datasets/\_\_init\_\_.py}
+maps short names (\texttt{eth}, \texttt{hotel}, \texttt{zara1},
+\texttt{zara2}, \texttt{univ}, \texttt{snu-asri}, \texttt{snu-asri-ood})
+to pre-instantiated \texttt{Dataset} objects with the appropriate time
+step ($\Delta t = 0.4$\,s for ETH/UCY, $\Delta t = 0.1$\,s for the
+SNU-ASRI lobby).
+Per-scene visualization metadata (background image, axis extent, static
+obstacle regions) is assembled by \texttt{DatasetSpec} /
+\texttt{get\_dataset\_spec} in \texttt{datasets/dataset\_loader.py}.
+
+\smallskip\noindent\textbf{Environment}
+(\texttt{envs/env.py}).
+The \texttt{Environment} class loads a \texttt{Dataset}, maintains the
+ego-robot state $(x, y, \theta)$, and advances the simulation by one
+time step via the unicycle model
+$x_{t+1} = x_t + \Delta t\, v \cos\theta_t$, \;
+$y_{t+1} = y_t + \Delta t\, v \sin\theta_t$, \;
+$\theta_{t+1} = \theta_t + \Delta t\, \omega$.
+\texttt{reset()}, \texttt{step(action)}, and \texttt{render(**kwargs)}
+mimic the OpenAI-Gym interface.
+At each step, \texttt{\_get\_obs()} returns the $H$-step pedestrian
+histories together with the ego pose, and
+\texttt{\_get\_side\_info()['future']} exposes the $N$-step ground-truth
+futures used by the hindsight competency indices.
+Static obstacle geometry is loaded from
+\texttt{assets/geometries/<dataset>.json} into a \texttt{Geometry}
+object defined in \texttt{envs/env\_utils.py}, which supports signed
+distance queries against axis-aligned \texttt{Rectangle}s.
+Scene rendering uses per-dataset homographies stored in
+\texttt{assets/homographies/<dataset>.txt}.
+
+\smallskip\noindent\textbf{Predictors}
+(\texttt{predictors/}).
+The \texttt{Predictors} class in \texttt{predictors/predictor.py} is a
+string-dispatched factory.
+Its constructor accepts one of
+\texttt{"linear"}, \texttt{"gp"}, \texttt{"traj"} (Trajectron++),
+\texttt{"eigen"} (EigenTrajectory), \texttt{"koopcast"},
+\texttt{"socialvae"}, \texttt{"STGCNN"} (Social-STGCNN), or
+\texttt{"pytorch"}, together with the dataset name; it then
+instantiates the corresponding forecaster with pre-trained weights
+automatically selected for that scene.
+Each concrete predictor lives in its own submodule
+(\texttt{linear\_predictor.py}, \texttt{gp\_predictor.py},
+ \texttt{koopcast\_predictor.py}, \texttt{trajectron\_predictor.py},
+ \texttt{eigen/}, \texttt{SocialVAE/}, \texttt{Social\_STGCNN/})
+and inherits from the abstract base \texttt{BasePredictors}
+(\texttt{wrapper\_predictor.py}), which fixes the
+\texttt{Dict[int, ndarray(H,2)] \textrightarrow\ Dict[int, ndarray(N,2)]}
+signature.
+
+\smallskip\noindent\textbf{Controllers}
+(\texttt{controllers/}).
+Two safety-aware controllers are currently exposed through the
+\texttt{controllers} factory in \texttt{controllers/controller.py}:
+\texttt{"mpc"} and \texttt{"mppi"}.
+\begin{itemize}
+  \item \texttt{BaseMPC} (\texttt{controllers/mpc.py}) performs a
+    two-stage decision.
+    It first enumerates candidate control sequences over a coarse
+    $(v, \omega)$ grid, rolls each out with the unicycle model, and
+    selects the path minimizing
+    $J = J_{\mathrm{inter}} + 10\,J_{\mathrm{term}} + 10^{3}\,J_{\mathrm{coll}}$,
+    where the collision penalty $J_{\mathrm{coll}}$ is incurred whenever
+    the path comes within $d_{\min}$ of either a static obstacle or a
+    predicted pedestrian position.
+    When \texttt{solve\_nlp=True}, the selected grid path is then
+    refined by the IPOPT-based nonlinear program
+    \texttt{controllers/optim\_solver.py::solve}, which warm-starts
+    from the grid solution and enforces the same collision constraints
+    as hard inequalities.
+  \item \texttt{KernelMPPI} (\texttt{controllers/mppi.py}) wraps
+    \texttt{pytorch\_mppi.KMPPI} with an RBF kernel over a small number
+    of support points.
+    The MPPI state is augmented with $N$ minimum-distance features
+    between the ego and the predicted pedestrian positions, which are
+    propagated as a shift register so that collision costs can be
+    evaluated in a batched, vectorized manner on the GPU.
+\end{itemize}
+Both controllers expose a common interface
+\texttt{(u, info) = controller(obs, prediction\_res, \dots)}, returning
+the first action and a dictionary \texttt{info = \{'X', 'U',
+'cost\_to\_go'\}} used by the score functions below.
+
+\smallskip\noindent\textbf{Conformal Predictors}
+(\texttt{conformal\_predictors/}).
+Two online conformal predictors are provided.
+\begin{itemize}
+  \item \texttt{DelayedACI} (\texttt{aci.py}) realizes the lagged
+    Adaptive Conformal Prediction scheme of
+    Dixit~\emph{et~al.}~\cite{dixit2023adaptive}: it maintains an
+    effective miscoverage level $\alpha_t$ that is updated by
+    $\alpha_{t+1} = \alpha_t + \gamma\,(\alpha - \mathbb{I}\{s_t >
+    \hat{q}_{t-N}\})$, and reports the empirical
+    $(1-\alpha_t)$-quantile of the most recent scores as the current
+    threshold.
+  \item \texttt{LinearQuantileTracker} (\texttt{lqt.py}) is the linear
+    quantile tracker of Areces~\emph{et~al.}~\cite{areces2025online},
+    updated by online projected subgradient descent; we employ the
+    delayed-feedback variant of
+    Quanrud--Khashabi~\cite{quanrud2015online} to account for the
+    lagged score availability of horizon-$N$ prediction.
+\end{itemize}
+Both modules share the interface \texttt{update(score)} $\rightarrow$ \texttt{covered}, \texttt{fit()}
+$\rightarrow$ \texttt{quantile}, and are therefore interchangeable as the conformal component of the pipeline.
+
+\smallskip\noindent\textbf{Score Functions}
+(\texttt{conformal\_predictors/scores.py},
+\texttt{hindsight\_scores.py}).
+Score functions quantify the error of the predictor-plus-controller
+pair.  The base class \texttt{ScoreFunction} implements the
+ratio-based normalization
+\begin{equation*}
+  s_t \;=\; \min\!\left(\frac{E^{\mathrm{model}}_t + \varepsilon}
+                             {E^{\mathrm{baseline}}_t + \varepsilon},\;
+                        c_{\max}\right),
+\end{equation*}
+and each subclass only has to implement \texttt{compute(...)} returning
+the pair $(E^{\mathrm{model}}_t, E^{\mathrm{baseline}}_t)$.  Three
+concrete score functions are provided, each paired with a hindsight
+counterpart in \texttt{hindsight\_scores.py} for post-hoc evaluation
+against the true future:
+\begin{itemize}
+  \item \texttt{PositionalDisplacementScoreFunction} (PD):
+    maximum $\ell_2$ displacement between the $i$-th predicted and
+    ground-truth pedestrian position at a chosen horizon step $i$;
+  \item \texttt{ActionDivergenceScoreFunction} (AD):
+    $\ell_2$ distance between the action applied at time $t-N$ and
+    the oracle action that would be recomputed under the true future;
+  \item \texttt{PlanningRegretScoreFunction} (PR):
+    difference between the realized MPC cost-to-go and the oracle
+    cost-to-go obtained by re-solving the control problem under the
+    true future.
+\end{itemize}
+AD and PR scores require the controller, the applied control, and the
+snapshot of the observation to be stored; the
+\texttt{save\_snapshot(...)} method of each score function persists
+these quantities frame by frame.
+
+\smallskip\noindent\textbf{Competency Indices}
+(\texttt{competency\_indices/core.py}).
+Three competency-index classes convert a score stream into a
+$[0,1]$-valued signal via $I_t = 1/(1+\bar{s}_t)$, where
+$\bar{s}_t$ denotes either a moving-average, conformalized, or
+hindsight-averaged aggregate of the raw scores.
+\begin{itemize}
+  \item \texttt{MovingAverageCompetencyIndex} averages the last
+    \texttt{window} scores;
+  \item \texttt{ConformalizedCompetencyIndex} composes a score with a
+    conformal predictor (either \texttt{DelayedACI} or
+    \texttt{LinearQuantileTracker}) and uses its quantile estimate as
+    $\bar{s}_t$;
+  \item \texttt{HindsightCompetencyIndex} consumes a hindsight score
+    and the ground-truth future for comparative, post-hoc evaluation.
+\end{itemize}
+The common API is
+\texttt{register(score, [cp,] name)} $\rightarrow$
+\texttt{update(obs)} $\rightarrow$ \texttt{forward()}, with
+\texttt{pad(0.5)} used as a burn-in value before the prediction
+horizon has elapsed.  This two-layer separation of scores and indices
+lets users add new error measures or new aggregation rules
+independently of each other.
+
+\subsection{Simulation Pipeline}
+
+Algorithm~\ref{alg:pipeline} summarizes the per-frame execution order
+of \texttt{examples/simulation\_mpc\_lqt.py}.
+At every frame the main loop runs the predictor, updates the score
+functions and competency indices, invokes the controller, applies the
+first action, and then (optionally) renders the scene.
+A \emph{linear} predictor is always run alongside the user-selected
+predictor to serve as the denominator $E^{\mathrm{baseline}}_t$ in the
+score normalization.
+
+\begin{algorithm}[h]
+\caption{Per-frame simulation pipeline in CANVAS.}
+\label{alg:pipeline}
+\begin{algorithmic}[1]
+\REQUIRE Environment $\mathcal{E}$, predictor $p$, baseline
+         predictor $p_{\mathrm{b}}$, controller $\pi$, conformal
+         predictors $\{\mathrm{CP}^i\}$, competency indices
+         $\{I^i\}$, goal $g$
+\STATE $\mathbf{x}_0, \mathrm{info}_0 \gets \mathcal{E}.\texttt{reset}()$
+\FOR{each frame $t$}
+  \STATE $\hat{\mathbf{y}}_t, \hat{\mathbf{y}}_t^{\mathrm{b}} \gets
+          p(\mathbf{x}_t^{\mathrm{non\text{-}ego}}),\,
+          p_{\mathrm{b}}(\mathbf{x}_t^{\mathrm{non\text{-}ego}})$
+  \STATE $\texttt{indices.update}(\mathbf{x}_t)$
+         \hfill\COMMENT{buffer histories in each score}
+  \IF{$t \ge N$}
+    \STATE $\texttt{indices.forward}()$
+           \hfill\COMMENT{score, CP update, $I_t \leftarrow 1/(1+\bar{s}_t)$}
+  \ELSE
+    \STATE $\texttt{indices.pad}(0.5)$
+  \ENDIF
+  \STATE $u_t, \mathrm{info}_t \gets \pi(\mathbf{x}_t, \hat{\mathbf{y}}_t)$
+  \STATE $u_t^{\mathrm{b}}, \mathrm{info}_t^{\mathrm{b}} \gets
+          \pi(\mathbf{x}_t, \hat{\mathbf{y}}_t^{\mathrm{b}})$
+  \STATE $\texttt{indices.save\_snapshot}(\{\pi, u_t, u_t^{\mathrm{b}},
+                                           \mathrm{info}_t.\texttt{U},
+                                           \hat{\mathbf{y}}_t, \dots\})$
+  \STATE $\texttt{h\_indices.forward}(\dots, \mathrm{info}_t.\texttt{future})$
+         \hfill\COMMENT{hindsight, uses ground truth}
+  \STATE $\mathbf{x}_{t+1}, \mathrm{info}_{t+1} \gets
+          \mathcal{E}.\texttt{step}(u_t)$
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+The key architectural invariant is that each component is invoked
+exactly once per frame and communicates only through the dictionary
+contract; the controller is additionally invoked once per frame on the
+\emph{baseline} prediction so that the AD and PR scores can compare
+model-driven and baseline-driven actions.
+This makes the data flow transparent and facilitates profiling: the
+prediction time, controller time, score-function time, and CI update
+time can each be measured independently.
+
+\subsection{Code Templates for Extension}
+\label{appendix:templates}
+
+To guide users from the control community who wish to extend CANVAS
+with a new model or metric, this subsection lists the minimal
+templates for each extension point.  All templates use the dictionary
+contract
+$\mathcal{P} = \{i \mapsto p_i \in \mathbb{R}^{N \times 2}\}$,
+$\mathcal{H} = \{i \mapsto h_i \in \mathbb{R}^{H \times 2}\}$.
+
+\smallskip\noindent\textbf{Custom predictor.}
+Subclass \texttt{BasePredictors} and implement \texttt{\_\_call\_\_}:
+%
+\begin{verbatim}
+from canvas.predictors.wrapper_predictor import BasePredictors
+
+class MyPredictor(BasePredictors):
+    def __init__(self, prediction_len=12, history_len=8,
+                 dt=0.1, device='cpu', **kwargs):
+        super().__init__(prediction_len, history_len, dt, device)
+        # ... load weights / build model ...
+
+    def __call__(self, tracking_result):
+        predictions = {}
+        for obj_id, h in tracking_result.items():
+            # h : np.ndarray of shape (H, 2)
+            predictions[obj_id] = self._forecast(h)  # (N, 2)
+        return predictions
+\end{verbatim}
+%
+Then register the new name in the \texttt{Predictors} constructor
+(\texttt{predictors/predictor.py}) together with per-dataset weight
+paths if needed.
+
+\smallskip\noindent\textbf{Custom controller.}
+A controller is any callable that consumes an observation dictionary
+and a prediction dictionary and returns the first action together
+with a diagnostic info dictionary:
+%
+\begin{verbatim}
+class MyController:
+    def __init__(self, prediction_horizon, dt, goal, d_min, **kwargs):
+        # ... store parameters ...
+
+    def __call__(self, obs, prediction_res,
+                 change_controller_state=False, warm_start=None):
+        x, y, th = (obs['ego']['position_x'],
+                    obs['ego']['position_y'],
+                    obs['ego']['orientation_z'])
+        # ... compute optimal trajectory (X, U) ...
+        info = {'X': X, 'U': U, 'cost_to_go': J}
+        return U[0], info
+
+    def cost_to_go(self, obs, prediction_res, U):
+        # Required only if used with the PlanningRegret score.
+        return J
+\end{verbatim}
+%
+Add a branch for the new name in \texttt{controllers/controller.py}.
+
+\smallskip\noindent\textbf{Custom score function.}
+Subclass \texttt{ScoreFunction} and return an error pair; the base
+class handles normalization, clipping, and snapshot management:
+%
+\begin{verbatim}
+from canvas.conformal_predictors.scores import ScoreFunction
+
+class MyScoreFunction(ScoreFunction):
+    def __init__(self, prediction_len, clip=100.):
+        super().__init__(prediction_len, clip)
+        # Declare which snapshot keys this score needs.
+        self._set_keys(keys=['controller', 'action',
+                             'prediction', 'obs'])
+
+    def compute(self, *args, **kwargs):
+        past = self._past_snapshot
+        N    = self._prediction_len
+        # Retrieve the frame-(t-N) snapshot.
+        ctrl   = past['controller'][-N]
+        action = past['action'][-N]
+        gt     = self._buffer.query(keys=past['prediction'][-N].keys())
+        e_model    = ...   # model error at t-N
+        e_baseline = ...   # baseline error at t-N (for normalization)
+        return e_model, e_baseline
+\end{verbatim}
+
+\smallskip\noindent\textbf{Custom competency index.}
+The two-layer design means most users will only add score functions.
+If a new aggregation rule is needed, subclass any of the three
+existing indices in \texttt{competency\_indices/core.py} and override
+\texttt{forward}; the \texttt{register}/\texttt{update}/%
+\texttt{save\_snapshot}/\texttt{pad} scaffolding can be reused as is.
+
+\smallskip\noindent\textbf{Custom dataset.}
+Place the trajectory tensor (shape $(T, n, 2)$) as an \texttt{.npy}
+file under \texttt{assets/datasets/}, add an entry to
+\texttt{PATHS\_REGISTERED} in \texttt{canvas/datasets/\_\_init\_\_.py}
+with the appropriate $\Delta t$, create the obstacle file
+\texttt{assets/geometries/<name>.json} and the homography
+\texttt{assets/homographies/<name>.txt}, and (optionally) register a
+\texttt{DatasetSpec} in \texttt{datasets/dataset\_loader.py} for
+visualization.
+
+\subsection{Reproducing an Experiment}
+
+A typical invocation of the main driver is
+%
+\begin{verbatim}
+python examples/simulation_mpc_lqt.py \
+    --dataset    zara1 \
+    --predictor  traj \
+    --predictor_base linear \
+    --visualize
+\end{verbatim}
+%
+which selects a scene from \texttt{RegisteredDatasets}, instantiates
+Trajectron++ as the primary predictor and the linear forecaster as
+the baseline, and runs the \texttt{BaseMPC} controller paired with
+three conformal competency indices (PD, AD, PR) all driven by a
+\texttt{LinearQuantileTracker}.  Hindsight analogues of the three
+indices are computed in parallel for comparative evaluation.  Output
+artifacts include per-frame rendered PDFs (when \texttt{--visualize}
+is set), aggregate competency-index trajectories
+(\texttt{indices.pdf}), raw score histories (\texttt{scores.pdf}),
+and empirical miscoverage curves (\texttt{coverage.pdf}).
+
+\subsection{Detection Utilities}
+
+The \texttt{canvas/detection/} module contains pedestrian-detection
+helpers (e.g., the \texttt{Box} data class in
+\texttt{detection\_utils.py}) that are used by auxiliary scripts when
+running CANVAS on raw video rather than on pre-tracked trajectories.
+These utilities are peripheral to the main prediction/CI loop and can
+be safely ignored when the input is already a dataset of
+\texttt{.npy} trajectories.
